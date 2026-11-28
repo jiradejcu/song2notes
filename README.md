@@ -70,3 +70,19 @@ python -m song2notes tests/fixtures/sample_song.wav -o /tmp/out
 - The drum classifier is a hand-tuned heuristic, not a trained model — treat
   its note pitches (kick/snare/hi-hat) as a best-effort guess, and the onset
   timing as the more reliable signal.
+
+## Recording system audio (Windows)
+
+`record_output.py` captures whatever this machine is playing (e.g. Spotify)
+via WASAPI loopback and saves it as a WAV in `input/`. It must run with
+native Windows Python (WSL can't see Windows audio devices):
+
+```powershell
+pip install "soundcard>=0.4.4" soundfile numpy
+python record_output.py --wait --stop-after-silence 3 -n my_song
+```
+
+Then press play. Recording starts when sound is detected and stops after
+3 s of silence, so you get one song per file. Other options: `-d SECONDS` to
+set a fixed length, Ctrl+C to stop by hand, `--list` / `--device NAME` to
+pick an output device, `-o DIR` to write somewhere else.
