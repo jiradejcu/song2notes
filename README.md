@@ -99,6 +99,9 @@ and starts a new one named after the episode title, e.g.
 `input/Episode 42_ Some Title.wav`. Characters Windows doesn't allow in file
 names become `_`, and a repeated title gets ` (2)` appended. Add
 `--skip-current` to skip the partial episode already playing when you start.
+Audio is written 5 s behind (`--pre-roll`), and at each change the buffered
+audio is split at the silent gap between episodes, so a new file doesn't
+miss the first second that played before Spotify reported the change.
 For the Spotify web player, pass `--media-app chrome` (or `msedge`). Run
 `python media_watch.py` to just print track changes.
 

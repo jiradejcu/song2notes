@@ -19,6 +19,7 @@ import re
 import sys
 import time
 import warnings
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -136,6 +137,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-current", action="store_true",
                    help="With --split-on-track-change: don't record the track already playing "
                         "at start (it would be partial); begin at the next one.")
+    p.add_argument("--pre-roll", type=float, default=5.0, metavar="SEC",
+                   help="With --split-on-track-change: write audio SEC seconds late so the "
+                        "start of each new track, played before the change is reported, "
+                        "goes into its file (default: 5).")
     p.add_argument("--samplerate", type=int, default=48000)
     p.add_argument("--device", help="Record a specific output device (substring of its name).")
     p.add_argument("--list", action="store_true", help="List output devices and exit.")
@@ -172,6 +177,13 @@ def main(argv: list[str] | None = None) -> int:
     silent_run = 0
     started = not args.wait
     first_track = True
+    stop = False
+    # Audio is written `delay` frames late. When the track changes, the
+    # buffered audio is split at the silent gap between tracks, so the start of
+    # the new track (played before the change was reported) lands in its file.
+    delay = int(args.pre_roll * sr) if split else 0
+    buffer: deque[tuple[np.ndarray, bool]] = deque()
+    buffered = 0
 
     def open_take(stem: str) -> Take:
         path = (unique_path(args.output_dir, safe_filename(stem)) if split
@@ -182,6 +194,54 @@ def main(argv: list[str] | None = None) -> int:
         print("Waiting for sound..." if not started else "Recording... (Ctrl+C to stop)")
         return Take(path, sr, trim)
 
+    def process(data: np.ndarray, loud: bool) -> None:
+        nonlocal started, total, silent_run, stop
+        if take is None or stop:
+            return
+        if not started:
+            if not loud:
+                return
+            started = True
+            print("\nSound detected, recording... (Ctrl+C to stop)")
+        if max_frames is not None:
+            data = data[: max_frames - total]
+        take.add(data, loud)
+        total += len(data)
+        silent_run = 0 if loud else silent_run + len(data)
+        if silence_limit and silent_run >= silence_limit:
+            print("\nSilence detected, stopping.")
+            stop = True
+        if max_frames is not None and total >= max_frames:
+            stop = True
+
+    def split_point() -> int:
+        """Index in `buffer` where the new track starts: the end of the last
+        silent run of >= 0.5 s (else of any silence). len(buffer) if none."""
+        flags = [loud for _, loud in buffer]
+        best_any = best_long = None
+        i = len(flags)
+        while i > 0:
+            if flags[i - 1]:
+                i -= 1
+                continue
+            run_end = i
+            while i > 0 and not flags[i - 1]:
+                i -= 1
+            if best_any is None:
+                best_any = run_end
+            if (run_end - i) * block >= sr // 2:
+                best_long = run_end
+                break
+        cut = best_long if best_long is not None else best_any
+        return len(flags) if cut is None else cut
+
+    def drain(n: int) -> None:
+        nonlocal buffered
+        for _ in range(n):
+            data, loud = buffer.popleft()
+            buffered -= len(data)
+            process(data, loud)
+
     if not split:
         take = open_take(args.name or datetime.now().strftime("recording_%Y%m%d_%H%M%S"))
 
@@ -189,8 +249,11 @@ def main(argv: list[str] | None = None) -> int:
     warnings.filterwarnings("ignore", category=sc.SoundcardRuntimeWarning)
     try:
         with loopback.recorder(samplerate=sr, channels=2, blocksize=block) as rec:
-            while True:
+            while not stop:
                 data = rec.record(numframes=block)
+                peak = float(np.max(np.abs(data))) if data.size else 0.0
+                buffer.append((data, peak >= threshold))
+                buffered += len(data)
 
                 if watcher is not None:
                     track = None
@@ -202,8 +265,11 @@ def main(argv: list[str] | None = None) -> int:
                     if track is not None:
                         print(f"\nNow playing: {track.label()}")
                         if take is not None:
+                            drain(split_point())  # the old track's remaining audio
                             take.close()
                             take = None
+                        else:
+                            drain(split_point())  # discard: nothing being recorded
                         if first_track and args.skip_current:
                             print("  (skipped: already playing at start)")
                         else:
@@ -212,34 +278,16 @@ def main(argv: list[str] | None = None) -> int:
                             take = open_take(track.title)
                         first_track = False
 
-                if take is None:
-                    continue
-
-                peak = float(np.max(np.abs(data))) if data.size else 0.0
-                loud = peak >= threshold
-
-                if not started:
-                    if not loud:
-                        continue
-                    started = True
-                    print("Sound detected, recording... (Ctrl+C to stop)")
-
-                if max_frames is not None:
-                    data = data[: max_frames - total]
-                take.add(data, loud)
-                total += len(data)
-
-                silent_run = 0 if loud else silent_run + len(data)
-                if silence_limit and silent_run >= silence_limit:
-                    print("\nSilence detected, stopping.")
-                    break
-                if max_frames is not None and total >= max_frames:
-                    break
-                print(f"\r  {take.written / sr:7.1f} s  level {20 * np.log10(peak + 1e-9):6.1f} dB",
-                      end="", flush=True)
+                while buffered > delay and buffer:
+                    drain(1)
+                if take is not None:
+                    print(f"\r  {take.written / sr:7.1f} s  level {20 * np.log10(peak + 1e-9):6.1f} dB",
+                          end="", flush=True)
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        if not stop:
+            drain(len(buffer))
         if take is not None:
             take.close()
         if watcher is not None:
