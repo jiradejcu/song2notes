@@ -101,3 +101,15 @@ names become `_`, and a repeated title gets ` (2)` appended. Add
 `--skip-current` to skip the partial episode already playing when you start.
 For the Spotify web player, pass `--media-app chrome` (or `msedge`). Run
 `python media_watch.py` to just print track changes.
+
+### Keep playing the next episode (Spotify web player)
+
+The web player sometimes stops after an episode with the next one loaded
+but paused. When that happens Chrome drops its Windows media session, so
+nothing outside the browser can resume it. `spotify_autoplay.user.js` runs
+inside the Spotify tab and presses Play in that case (only within 30 s of
+an episode ending, so pausing mid-episode is left alone).
+
+Install the [Tampermonkey](https://www.tampermonkey.net/) extension, create a
+new script, paste in `spotify_autoplay.user.js` and save. Then reload
+open.spotify.com.

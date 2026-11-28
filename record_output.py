@@ -28,6 +28,7 @@ import soundfile as sf
 
 DEFAULT_DIR = Path(__file__).resolve().parent / "input"
 MAX_KEPT_GAP = 5.0  # seconds of silence kept inside a file when trimming is on
+SFC_SET_UPDATE_HEADER_AUTO = 0x1061  # libsndfile command id
 
 
 def list_devices() -> None:
@@ -69,6 +70,9 @@ class Take:
     def __init__(self, path: Path, sr: int, trim: bool):
         self.path, self.sr, self.trim = path, sr, trim
         self.file = sf.SoundFile(path, "w", samplerate=sr, channels=2, subtype="PCM_16")
+        # Rewrite the WAV header's length fields after every write, so the file
+        # is playable while still recording and survives the process being killed.
+        sf._snd.sf_command(self.file._file, SFC_SET_UPDATE_HEADER_AUTO, sf._ffi.NULL, 1)
         self.written = 0
         self.pending: list[np.ndarray] = []  # silent chunks not yet written
         self.pending_frames = 0
