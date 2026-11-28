@@ -11,6 +11,12 @@ import queue
 import threading
 from dataclasses import dataclass
 
+# Import every projection the watcher touches here, on the importing thread.
+# winrt otherwise loads them lazily inside the watcher thread, and doing that
+# while soundcard initialises WASAPI on the main thread has crashed Python
+# with heap corruption (0xc0000374).
+import winrt.windows.foundation  # noqa: F401
+import winrt.windows.foundation.collections  # noqa: F401
 from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
 )
@@ -35,12 +41,17 @@ class MediaWatcher:
         self.changes: queue.Queue[Track] = queue.Queue()
         self._dirty = threading.Event()
         self._stop = threading.Event()
+        self._ready = threading.Event()
         self._last: Track | None = None
         self._subscribed: dict[str, object] = {}  # app id -> session (keeps handlers alive)
         self._thread = threading.Thread(target=lambda: asyncio.run(self._run()), daemon=True)
 
-    def start(self) -> "MediaWatcher":
+    def start(self, timeout: float = 10.0) -> "MediaWatcher":
+        """Start watching; returns once connected to the media session manager,
+        so callers don't initialise other native audio code concurrently."""
         self._thread.start()
+        if not self._ready.wait(timeout):
+            raise RuntimeError("Timed out connecting to Windows media sessions")
         return self
 
     def stop(self) -> None:
@@ -56,6 +67,7 @@ class MediaWatcher:
     async def _run(self) -> None:
         manager = await SessionManager.request_async()
         manager.add_sessions_changed(lambda *_: self._dirty.set())
+        self._ready.set()
         while not self._stop.is_set():
             session = self._find_session(manager)
             if session is not None:

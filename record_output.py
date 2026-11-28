@@ -14,6 +14,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import queue
 import re
 import sys
@@ -28,6 +29,10 @@ import soundcard as sc
 import soundfile as sf
 
 DEFAULT_DIR = Path(__file__).resolve().parent / "input"
+
+# A crash inside a native library (soundcard/winrt/libsndfile) otherwise exits
+# silently; this prints the Python stack of every thread instead.
+faulthandler.enable(all_threads=True)
 MAX_KEPT_GAP = 5.0  # seconds of silence kept inside a file when trimming is on
 SFC_SET_UPDATE_HEADER_AUTO = 0x1061  # libsndfile command id
 
