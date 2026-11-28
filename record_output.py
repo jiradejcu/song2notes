@@ -1,4 +1,4 @@
-"""Record this machine's audio output (what you hear) to a WAV file.
+"""Record this machine's audio output (what you hear) to WAV files.
 
 Uses WASAPI loopback on Windows (via the `soundcard` package), so it must be
 run with native Windows Python, not inside WSL.
@@ -8,10 +8,14 @@ Examples:
     python record_output.py -d 30                 # record 30 seconds
     python record_output.py --wait --stop-after-silence 3 -n my_song
         # start when sound begins (press play in Spotify), stop after 3 s of silence
+    python record_output.py --split-on-track-change --wait
+        # one file per Spotify episode/track, named after its title
 """
 from __future__ import annotations
 
 import argparse
+import queue
+import re
 import sys
 import time
 import warnings
@@ -23,6 +27,7 @@ import soundcard as sc
 import soundfile as sf
 
 DEFAULT_DIR = Path(__file__).resolve().parent / "input"
+MAX_KEPT_GAP = 5.0  # seconds of silence kept inside a file when trimming is on
 
 
 def list_devices() -> None:
@@ -43,18 +48,90 @@ def find_loopback(device: str | None):
     return speaker, sc.get_microphone(id=str(speaker.id), include_loopback=True)
 
 
+def safe_filename(name: str, max_len: int = 150) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    name = re.sub(r"\s+", " ", name).strip().rstrip(". ")
+    return name[:max_len].rstrip(". ") or "untitled"
+
+
+def unique_path(directory: Path, stem: str) -> Path:
+    path = directory / f"{stem}.wav"
+    n = 2
+    while path.exists():
+        path = directory / f"{stem} ({n}).wav"
+        n += 1
+    return path
+
+
+class Take:
+    """One output WAV file. Optionally holds back silence so it can be trimmed."""
+
+    def __init__(self, path: Path, sr: int, trim: bool):
+        self.path, self.sr, self.trim = path, sr, trim
+        self.file = sf.SoundFile(path, "w", samplerate=sr, channels=2, subtype="PCM_16")
+        self.written = 0
+        self.pending: list[np.ndarray] = []  # silent chunks not yet written
+        self.pending_frames = 0
+
+    def add(self, data: np.ndarray, loud: bool) -> None:
+        if not self.trim:
+            self._write(data)
+            return
+        if loud:
+            for chunk in self.pending:
+                self._write(chunk)
+            self.pending, self.pending_frames = [], 0
+            self._write(data)
+        else:
+            self.pending.append(data)
+            self.pending_frames += len(data)
+            # Long gaps (pauses, waiting between episodes) are not kept in full.
+            while self.pending_frames > MAX_KEPT_GAP * self.sr:
+                self.pending_frames -= len(self.pending.pop(0))
+
+    def _write(self, data: np.ndarray) -> None:
+        self.file.write(data)
+        self.written += len(data)
+
+    def close(self) -> None:
+        if self.trim and self.written:
+            # Keep up to half a second of the trailing silence.
+            tail = np.concatenate(self.pending)[: self.sr // 2] if self.pending else None
+            if tail is not None:
+                self._write(tail)
+        elif self.pending:
+            for chunk in self.pending:
+                self._write(chunk)
+        self.file.close()
+        if self.written == 0:
+            self.path.unlink(missing_ok=True)
+            print(f"\n  (nothing recorded, removed {self.path.name})")
+        else:
+            print(f"\n  Saved {self.written / self.sr:.1f} s -> {self.path}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Record system audio output to a WAV file.")
+    p = argparse.ArgumentParser(description="Record system audio output to WAV files.")
     p.add_argument("-o", "--output-dir", type=Path, default=DEFAULT_DIR,
                    help=f"Folder to write to (default: {DEFAULT_DIR}).")
     p.add_argument("-n", "--name", help="File name without extension (default: timestamp).")
-    p.add_argument("-d", "--duration", type=float, help="Stop after this many seconds.")
+    p.add_argument("-d", "--duration", type=float, help="Stop after this many seconds in total.")
     p.add_argument("--wait", action="store_true",
-                   help="Don't start writing until sound is detected.")
+                   help="Don't start writing a file until sound is detected.")
     p.add_argument("--stop-after-silence", type=float, metavar="SEC",
                    help="Stop after SEC seconds of continuous silence (once sound has started).")
     p.add_argument("--threshold-db", type=float, default=-50.0,
                    help="Level below which audio counts as silence (default: -50 dBFS).")
+    p.add_argument("--split-on-track-change", action="store_true",
+                   help="Start a new file, named after the episode/track title, whenever "
+                        "the media player switches tracks.")
+    p.add_argument("--media-app", default="spotify",
+                   help="With --split-on-track-change: which app's media session to follow "
+                        "(substring of its app id; use 'chrome' or 'msedge' for the web "
+                        "player). Default: spotify.")
+    p.add_argument("--skip-current", action="store_true",
+                   help="With --split-on-track-change: don't record the track already playing "
+                        "at start (it would be partial); begin at the next one.")
     p.add_argument("--samplerate", type=int, default=48000)
     p.add_argument("--device", help="Record a specific output device (substring of its name).")
     p.add_argument("--list", action="store_true", help="List output devices and exit.")
@@ -66,32 +143,74 @@ def main(argv: list[str] | None = None) -> int:
 
     speaker, loopback = find_loopback(args.device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    name = args.name or datetime.now().strftime("recording_%Y%m%d_%H%M%S")
-    path = args.output_dir / f"{name}.wav"
-    if path.exists():
-        sys.exit(f"{path} already exists; choose another --name.")
+    split = args.split_on_track_change
 
     sr = args.samplerate
     block = sr // 10  # 100 ms chunks
     threshold = 10 ** (args.threshold_db / 20)
     max_frames = int(args.duration * sr) if args.duration else None
     silence_limit = int(args.stop_after_silence * sr) if args.stop_after_silence else None
+    trim = bool(args.wait or silence_limit or split)
+
+    watcher = None
+    if split:
+        from media_watch import MediaWatcher
+        watcher = MediaWatcher(args.media_app).start()
 
     print(f"Capturing: {speaker.name}")
-    print(f"Writing:   {path}")
-    print("Waiting for sound..." if args.wait else "Recording... (Ctrl+C to stop)")
+    if split:
+        print(f"Following media session of '{args.media_app}' - one file per track.")
+        print("Waiting for a track to play..." if not args.skip_current
+              else "Skipping the current track; recording starts at the next one.")
 
-    written = 0
+    take: Take | None = None
+    total = 0
     silent_run = 0
     started = not args.wait
-    t0 = time.monotonic()
+    first_track = True
+
+    def open_take(stem: str) -> Take:
+        path = (unique_path(args.output_dir, safe_filename(stem)) if split
+                else args.output_dir / f"{stem}.wav")
+        if not split and path.exists():
+            sys.exit(f"{path} already exists; choose another --name.")
+        print(f"\nWriting:   {path}")
+        print("Waiting for sound..." if not started else "Recording... (Ctrl+C to stop)")
+        return Take(path, sr, trim)
+
+    if not split:
+        take = open_take(args.name or datetime.now().strftime("recording_%Y%m%d_%H%M%S"))
+
     # soundcard warns about discontinuities when nothing is playing; that's expected.
     warnings.filterwarnings("ignore", category=sc.SoundcardRuntimeWarning)
     try:
-        with loopback.recorder(samplerate=sr, channels=2, blocksize=block) as rec, \
-                sf.SoundFile(path, "w", samplerate=sr, channels=2, subtype="PCM_16") as out:
+        with loopback.recorder(samplerate=sr, channels=2, blocksize=block) as rec:
             while True:
                 data = rec.record(numframes=block)
+
+                if watcher is not None:
+                    track = None
+                    try:
+                        while True:  # take only the latest change
+                            track = watcher.changes.get_nowait()
+                    except queue.Empty:
+                        pass
+                    if track is not None:
+                        print(f"\nNow playing: {track.label()}")
+                        if take is not None:
+                            take.close()
+                            take = None
+                        if first_track and args.skip_current:
+                            print("  (skipped: already playing at start)")
+                        else:
+                            started = not args.wait
+                            silent_run = 0
+                            take = open_take(track.title)
+                        first_track = False
+
+                if take is None:
+                    continue
+
                 peak = float(np.max(np.abs(data))) if data.size else 0.0
                 loud = peak >= threshold
 
@@ -102,34 +221,26 @@ def main(argv: list[str] | None = None) -> int:
                     print("Sound detected, recording... (Ctrl+C to stop)")
 
                 if max_frames is not None:
-                    data = data[: max_frames - written]
-                out.write(data)
-                written += len(data)
+                    data = data[: max_frames - total]
+                take.add(data, loud)
+                total += len(data)
 
                 silent_run = 0 if loud else silent_run + len(data)
                 if silence_limit and silent_run >= silence_limit:
                     print("\nSilence detected, stopping.")
                     break
-                if max_frames is not None and written >= max_frames:
+                if max_frames is not None and total >= max_frames:
                     break
-                print(f"\r  {written / sr:7.1f} s  level {20 * np.log10(peak + 1e-9):6.1f} dB",
+                print(f"\r  {take.written / sr:7.1f} s  level {20 * np.log10(peak + 1e-9):6.1f} dB",
                       end="", flush=True)
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        if take is not None:
+            take.close()
+        if watcher is not None:
+            watcher.stop()
 
-    if written == 0:
-        path.unlink(missing_ok=True)
-        print("Nothing recorded.")
-        return 1
-
-    # Trim the trailing silence that triggered the auto-stop.
-    if silence_limit and silent_run >= silence_limit:
-        keep = max(written - silent_run + sr // 2, 1)
-        audio, _ = sf.read(path)
-        sf.write(path, audio[:keep], sr, subtype="PCM_16")
-        written = keep
-
-    print(f"Saved {written / sr:.1f} s to {path} ({time.monotonic() - t0:.0f} s elapsed)")
     return 0
 
 

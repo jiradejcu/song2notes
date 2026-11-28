@@ -78,7 +78,7 @@ via WASAPI loopback and saves it as a WAV in `input/`. It must run with
 native Windows Python (WSL can't see Windows audio devices):
 
 ```powershell
-pip install "soundcard>=0.4.4" soundfile numpy
+pip install "soundcard>=0.4.4" soundfile numpy winrt-runtime winrt-Windows.Media.Control winrt-Windows.Foundation winrt-Windows.Foundation.Collections
 python record_output.py --wait --stop-after-silence 3 -n my_song
 ```
 
@@ -86,3 +86,18 @@ Then press play. Recording starts when sound is detected and stops after
 3 s of silence, so you get one song per file. Other options: `-d SECONDS` to
 set a fixed length, Ctrl+C to stop by hand, `--list` / `--device NAME` to
 pick an output device, `-o DIR` to write somewhere else.
+
+### One file per episode
+
+```powershell
+python record_output.py --split-on-track-change --wait
+```
+
+This follows Spotify's Windows media session (the info shown in the volume
+flyout). Each time the episode or track changes, it closes the current file
+and starts a new one named after the episode title, e.g.
+`input/Episode 42_ Some Title.wav`. Characters Windows doesn't allow in file
+names become `_`, and a repeated title gets ` (2)` appended. Add
+`--skip-current` to skip the partial episode already playing when you start.
+For the Spotify web player, pass `--media-app chrome` (or `msedge`). Run
+`python media_watch.py` to just print track changes.
